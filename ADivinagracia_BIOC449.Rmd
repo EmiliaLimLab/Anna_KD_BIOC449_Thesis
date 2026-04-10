@@ -1,0 +1,1465 @@
+---
+title: 'BIOC 449 Honours Thesis: Anna Divinagracia'
+output:
+  html_document: default
+  pdf_document: default
+---
+
+# Packages
+
+```{r Libraries}
+library(tidyverse)
+library(data.table)
+library(ggrepel)
+library(scales)
+library(patchwork)
+library(clusterProfiler)
+library(fgsea)
+library(pcaMethods)
+library(KEGGREST)
+```
+
+# Data sets
+
+```{r Datasets}
+## Baseline clinical data
+clinical_table <- fread("/projects/lim_lab/datasets/CLSA/2401026_UBC_ELim_BL/2401026_UBC_ELim_Baseline_CoPv7.csv")
+
+## Column IDs for the metabolites in each of the sets is CHEM_ID, use to find the name of the metabolite and other identifiers
+chemid_ref <- fread("/projects/lim_lab/datasets/CLSA/CLSA_METABOLOMICS_v1_04092021/CLSA COMBINED_ANNOTATIONTABLEALL_v1.CSV")
+
+## Normalized data for all metabolites detected (ready for analysis)
+normalized_data <- fread("/projects/lim_lab/datasets/CLSA/CLSA_METABOLOMICS_v1_04092021/CLSA COMBINED_QCNORMIMPDATAALL_v1.CSV")
+```
+
+-   `clinical_table`: Baseline clinical data from all CLSA participants
+-   `chemid_ref`: Information on metabolites
+-   `normalized_data`: Metabolite expression data from select CLSA participants
+
+# Cleaning participant data
+
+## Merging participant data and metabolite expression data
+
+Since `normalized_data` contains metabolite expression data in terms of area-under-the-curve, we need to log-transform the data to ensure that we account for the values that are very high without them being outliers:
+
+```{r}
+lntransformed_data <- cbind(
+  ADM_METABOLON_COM = normalized_data$ADM_METABOLON_COM,
+  as.data.frame(lapply(normalized_data[, 2:ncol(normalized_data)],
+                       function(x) log(x)), check.names = FALSE))
+```
+
+Since `clinical_table` contains participant information and `lntransformed_data` contains log-transformed metabolite expression data, we can create a merged data frame, `cohort_data`, that only retains pertinent patient information. Specifically, the following code...
+
+-   removes participants without metabolite data
+-   removes metabolites without any peak data
+-   merges participant data and metabolite expression data
+
+```{r}
+cohort_data <- clinical_table[, c("ADM_METABOLON_COM", "SEX_ASK_COM",
+                                  "AGE_NMBR_COM", "ED_HSGR_COM",
+                                  "HWT_DBMI_COM", "HWT_DISW_COM",
+                                  "ALC_FREQ_COM", "INC_TOT_COM",
+                                  "ICQ_SMOKE_COM", "DXA_WB_ETHNICITY_COM",
+                                  "temp_exp_com", "temp_1yr_com",
+                                  "pm25_exp_com", "pm25_1yr_com",
+                                  "o3_exp_com", "o3_1yr_com",
+                                  "no2_exp_com", "no2_1yr_com",
+                                  "so2_exp_com", "so2_1yr_com")] %>%
+  drop_na(ADM_METABOLON_COM) %>%
+  mutate(temp_exp_com = replace(temp_exp_com, which(temp_exp_com < 0), NA)) %>%
+  mutate(temp_1yr_com = replace(temp_1yr_com, which(temp_1yr_com < 0), NA)) %>%
+  mutate(pm25_exp_com = replace(pm25_exp_com, which(pm25_exp_com < 0), NA)) %>%
+  mutate(pm25_1yr_com = replace(pm25_1yr_com, which(pm25_1yr_com < 0), NA)) %>%
+  mutate(o3_exp_com = replace(o3_exp_com, which(o3_exp_com < 0), NA)) %>%
+  mutate(o3_1yr_com = replace(o3_1yr_com, which(o3_1yr_com < 0), NA)) %>%
+  mutate(no2_exp_com = replace(no2_exp_com, which(no2_exp_com < 0), NA)) %>%
+  mutate(no2_1yr_com = replace(no2_1yr_com, which(no2_1yr_com < 0), NA)) %>%
+  mutate(so2_exp_com = replace(so2_exp_com, which(so2_exp_com < 0), NA)) %>%
+  mutate(so2_1yr_com = replace(so2_1yr_com, which(so2_1yr_com < 0), NA)) %>%
+  left_join(lntransformed_data, by = "ADM_METABOLON_COM")
+```
+
+## Removing underrepresented metabolites
+
+Not all metabolites are measured in all participants. To ensure that there are no skewing of results, underrepresented metabolites, defined as being undetected in at least 50% of participants, are removed from analysis.
+
+```{r}
+# Identify metabolites that are not represented in at least 50% of participants
+underrepresented_metabolites <- cohort_data[, `35`:ncol(cohort_data)] %>%
+    summarize(across(everything(), ~ sum(is.na(.)))) %>%
+    pivot_longer(cols = everything(), names_to = "METABOLITE", values_to = "COUNT") %>%
+    filter(COUNT > nrow(cohort_data)/2)
+
+# Remove underrepresented metabolites
+cohort_data <- cohort_data %>% select(-c(underrepresented_metabolites$METABOLITE))
+
+# Display number of underrepresented metabolites
+nrow(underrepresented_metabolites)
+```
+
+## Filtering cohort by availability of pollutant exposure data
+
+```{r}
+# Display initial number of participants
+nrow(cohort_data)
+
+# Filter by 24-hour pollutant and temperature averages
+cohort_data <- cohort_data %>% filter(!if_any(c(11, 13, 15, 17, 19), is.na))
+nrow(cohort_data)
+
+# Filter by 1-year pollutant and temperature averages
+cohort_data <- cohort_data %>% filter(!if_any(c(12, 14, 16, 18, 20), is.na))
+nrow(cohort_data)
+```
+
+# Aim 1.1: Characterize the CLSA cohort
+
+The first aim of the project is to characterize the CLSA cohort and identify the key determinants of metabolome variability. To accomplish the first part of this aim, the following code snippets will summarize the cohort demographics.
+
+```{r}
+# Summary statistics
+cohort_summary_statistics <- data.frame(Statistic = character(), Value = numeric(), SD = numeric()) %>%
+  
+  add_row(Statistic = "Total number of participants (n)",
+          Value = nrow(cohort_data), SD = NA) %>%
+  
+  add_row(Statistic = "Age (years)",
+          Value = mean(cohort_data$AGE_NMBR_COM), SD = sd(cohort_data$AGE_NMBR_COM)) %>%
+  add_row(Statistic = "Female (%)",
+          Value = prop.table(table(cohort_data$SEX_ASK_COM))[1] * 100, SD = NA) %>%
+  
+  add_row(Statistic = "Graduated high school (%)",
+          Value = prop.table(table(cohort_data$ED_HSGR_COM, exclude = c(8, NA)))[1] * 100, SD = NA) %>%
+  
+  add_row(Statistic = "Frequent alcohol consumption (%)",
+          Value = sum(prop.table(table(cohort_data$ALC_FREQ_COM, exclude = c(98, 99, NA)))[1:3]) * 100, SD = NA) %>%
+  add_row(Statistic = "Occasional alcohol consumption (%)",
+          Value = sum(prop.table(table(cohort_data$ALC_FREQ_COM, exclude = c(98, 99, NA)))[4:7]) * 100, SD = NA) %>%
+  add_row(Statistic = "No alcohol consumption (%)",
+          Value = sum(prop.table(table(cohort_data$ALC_FREQ_COM, exclude = c(98, 99, NA)))[8]) * 100, SD = NA) %>%
+  
+  add_row(Statistic = "Underweight (%)",
+          Value = prop.table(table(cohort_data$HWT_DISW_COM, exclude = NA))[1] * 100, SD = NA) %>%
+  add_row(Statistic = "Normal weight (%)",
+          Value = prop.table(table(cohort_data$HWT_DISW_COM, exclude = NA))[2] * 100, SD = NA) %>%
+  add_row(Statistic = "Overweight (%)",
+          Value = prop.table(table(cohort_data$HWT_DISW_COM, exclude = NA))[3] * 100, SD = NA) %>%
+  add_row(Statistic = "Class I obese (%)",
+          Value = prop.table(table(cohort_data$HWT_DISW_COM, exclude = NA))[4] * 100, SD = NA) %>%
+  add_row(Statistic = "Class II obese (%)",
+          Value = prop.table(table(cohort_data$HWT_DISW_COM, exclude = NA))[5] * 100, SD = NA) %>%
+  add_row(Statistic = "Class III obese (%)",
+          Value = prop.table(table(cohort_data$HWT_DISW_COM, exclude = NA))[6] * 100, SD = NA)
+  
+```
+
+```{r}
+# Tobacco smoker status
+## ["1"]: Current smokers (9.41%)
+## ["2"]: Never-smokers (47.55%)
+## ["3"]: Former-smokers (43.04%)
+prop.table(table(cohort_data$ICQ_SMOKE_COM))
+```
+
+```{r}
+# Income bracket (excluding NAs)
+## ["1"] represent participants with income less than $20,000: 4.13%
+## ["2"] represent participants with income within $20,000 - $50,000: 20.79%
+## ["3"] represent participants with income within $50,000 - $100,000: 35.75%
+## ["4"] represent participants with income within $100,000 - $150,000: 21.73%
+## ["5"] represent participants with income more than $150,000: 17.60%
+prop.table(table(cohort_data$INC_TOT_COM, exclude = c(8, 9, NA)))
+```
+
+```{r}
+# Ethnicity (93.43% White, excluding NAs)
+prop.table(table(cohort_data$DXA_WB_ETHNICITY_COM, exclude = NA))
+```
+
+```{r}
+# Temperature (Celsius)
+## 24h temperature: 12.537 +- 6.607 degrees Celsius
+mean(cohort_data$temp_exp_com, na.rm = TRUE)
+sd(cohort_data$temp_exp_com, na.rm = TRUE)
+
+## 1yr temperature: 7.908 +- 2.156 degrees Celsius
+mean(cohort_data$temp_1yr_com, na.rm = TRUE)
+sd(cohort_data$temp_1yr_com, na.rm = TRUE)
+```
+
+```{r}
+# 24h pollutant averages
+## 24h PM2.5 exposure: 6.597 ± 3.974 ug/m^3
+mean(cohort_data$pm25_exp_com, na.rm = TRUE)
+sd(cohort_data$pm25_exp_com, na.rm = TRUE)
+
+## 24h NO2 exposure: 6.956 ± 3.991 ppb
+mean(cohort_data$no2_exp_com, na.rm = TRUE)
+sd(cohort_data$no2_exp_com, na.rm = TRUE)
+
+## 24h O3 exposure: 23.711 ± 8.879 ppb
+mean(cohort_data$o3_exp_com, na.rm = TRUE)
+sd(cohort_data$o3_exp_com, na.rm = TRUE)
+
+## 24h SO2 exposure: 0.910 ± 1.213 ppb
+mean(cohort_data$so2_exp_com, na.rm = TRUE)
+sd(cohort_data$so2_exp_com, na.rm = TRUE)
+```
+
+```{r}
+# 1yr pollutant averages
+## 1yr PM2.5 exposure: 6.729 ± 1.278 ug/m^3
+mean(cohort_data$pm25_1yr_com, na.rm = TRUE)
+sd(cohort_data$pm25_1yr_com, na.rm = TRUE)
+
+## 1yr NO2 exposure: 7.498 ± 2.331 ppb
+mean(cohort_data$no2_1yr_com, na.rm = TRUE)
+sd(cohort_data$no2_1yr_com, na.rm = TRUE) 
+
+## 1yr O3 exposure: 23.990 ± 3.487 ppb
+mean(cohort_data$o3_1yr_com, na.rm = TRUE)
+sd(cohort_data$o3_1yr_com, na.rm = TRUE)
+
+## 1yr SO2 exposure: 1.039 ± 0.775 ppb
+mean(cohort_data$so2_1yr_com, na.rm = TRUE)
+sd(cohort_data$so2_1yr_com, na.rm = TRUE)
+```
+
+
+# Aim 1.2: Identify key determinants of metabolome variability using principal component analysis
+
+Seeing as the expression data from the participants is reflective of the Canadian population, we will then determine the factors that drive the metabolomic differences in the population and to validate our data set against knowns from the literature.
+
+```{r}
+# Perform CA
+# Imputation of NA values is by SVD
+# Scaling is by unit variance; PCA will centre the data
+pca_svdimpute_cohort <- pca(cohort_data[, `35`:ncol(cohort_data)],
+                            method = "svdImpute", nPcs = 10,
+                            scale = "uv", center = TRUE)
+```
+
+The following code block then maps the PC scores unto the participants. The participants' metadata are also added to the data frame to determine the factors that drive variation in the data set.
+
+```{r}
+# Add metadata on PCA results
+pca_svdimpute_cohort_scores <- as.data.frame(scores(pca_svdimpute_cohort)) %>%
+  cbind(cohort_data[, c(1:20)])
+```
+
+```{r}
+# Plot PCA results
+ggplot(pca_svdimpute_cohort_scores, aes(x = PC1, y = PC2, color = AGE_NMBR_COM)) +
+  geom_point(size = 0.5) +
+  labs(
+    x = paste0("PC1 (", round(summary(pca_svdimpute_cohort)[1, 1] * 100, 1), "%)"),
+    y = paste0("PC2 (", round(summary(pca_svdimpute_cohort)[1, 2] * 100, 1), "%)"),
+    color = "Participant age"
+  ) +
+  scale_color_gradient(low = "#2CB2BA", high = "#FBB92D") +
+  theme_minimal()
+
+ggplot(pca_svdimpute_cohort_scores, aes(x = PC1, y = PC2, color = SEX_ASK_COM)) +
+  geom_point(size = 0.5) +
+  stat_ellipse(type = "norm") +
+  labs(
+    x = paste0("PC1 (", round(summary(pca_svdimpute_cohort)[1, 1] * 100, 1), "%)"),
+    y = paste0("PC2 (", round(summary(pca_svdimpute_cohort)[1, 2] * 100, 1), "%)"),
+    color = "Participant sex"
+  ) +
+  theme_minimal()
+```
+
+From the PCA, we have found that age and sex drive 12.8% of the variation in our data set's metabolite expression. This justifies their inclusion as covariates in our generalized linear model later on.
+
+# Pre-processing: Imputation and releveling
+
+We need to consider that the generalized linear model excludes data that have NA values. Thus, the following code block imputes the mode category or mean value (wherever applicable) for a variety of covariates relevant for downstream analysis.
+
+```{r}
+# Impute mode and mean values
+cohort_data <- cohort_data %>%
+  mutate(
+    ALC_FREQ_COM = ifelse(is.na(ALC_FREQ_COM), 3, ALC_FREQ_COM),
+    DXA_WB_ETHNICITY_COM = ifelse(is.na(DXA_WB_ETHNICITY_COM),
+                                  "W", DXA_WB_ETHNICITY_COM),
+    ED_HSGR_COM = ifelse(is.na(ED_HSGR_COM) | ED_HSGR_COM == 8, 1, ED_HSGR_COM),
+    HWT_DBMI_COM = ifelse(is.na(HWT_DBMI_COM),
+                          mean(cohort_data$HWT_DBMI_COM, na.rm = TRUE), HWT_DBMI_COM),
+    INC_TOT_COM = ifelse(is.na(INC_TOT_COM) | INC_TOT_COM %in% c(8, 9), 3, INC_TOT_COM)
+  )
+```
+
+For simpler categorization and easier incorporation into downstream analyses, the following code relabels and relevels some variables.
+
+```{r}
+# Relabel and relevel smoker status (reference: "Never-smoker")
+cohort_data <- cohort_data %>%
+  mutate(ICQ_SMOKE_COM = case_when(
+    ICQ_SMOKE_COM == 1 ~ "Current-smoker",
+    ICQ_SMOKE_COM == 2 ~ "Never-smoker",
+    ICQ_SMOKE_COM == 3 ~ "Former-smoker"
+  ))
+
+cohort_data$ICQ_SMOKE_COM <- cohort_data$ICQ_SMOKE_COM %>%
+  as.factor() %>%
+  relevel(ref = "Never-smoker")
+```
+
+```{r}
+# Relabel and relevel high school graduation
+cohort_data <- cohort_data %>%
+  mutate(ED_HSGR_COM = case_when(
+    ED_HSGR_COM == 1 ~ "HS-Graduate",
+    ED_HSGR_COM == 2 ~ "Non-HS-Graduate"
+  ))
+
+cohort_data$ED_HSGR_COM <- cohort_data$ED_HSGR_COM %>%
+  as.factor() %>%
+  relevel(ref = "HS-Graduate")
+```
+
+```{r}
+# Transform income as factor
+cohort_data$INC_TOT_COM <- cohort_data$INC_TOT_COM %>%
+  as.factor()
+```
+
+```{r}
+# Relabel and relevel alcohol consumption
+cohort_data <- cohort_data %>%
+  mutate(ALC_FREQ_COM = case_when(
+    ALC_FREQ_COM <= 3 ~ "Frequent",
+    ALC_FREQ_COM <= 7 & ALC_FREQ_COM >= 4 ~ "Occasional",
+    ALC_FREQ_COM == 96 ~ "Never"
+  ))
+
+cohort_data$ALC_FREQ_COM <- cohort_data$ALC_FREQ_COM %>%
+  as.factor() %>%
+  relevel(ref = "Never")
+```
+
+```{r}
+# Relabel and relevel ethnicity
+cohort_data <- cohort_data %>%
+  mutate(DXA_WB_ETHNICITY_COM = case_when(
+    DXA_WB_ETHNICITY_COM == "W" ~ "W",
+    DXA_WB_ETHNICITY_COM %in% c("B", "H", "O") ~ "NW"
+  ))
+
+cohort_data$DXA_WB_ETHNICITY_COM <- cohort_data$DXA_WB_ETHNICITY_COM %>%
+  as.factor() %>%
+  relevel(ref = "W")
+```
+
+```{r}
+# IQR Scaling
+PM25_24h_IQR <- IQR(cohort_data$pm25_exp_com, na.rm = TRUE)
+NO2_24h_IQR <- IQR(cohort_data$no2_exp_com, na.rm = TRUE)
+SO2_24h_IQR <- IQR(cohort_data$so2_exp_com, na.rm = TRUE)
+O3_24h_IQR <- IQR(cohort_data$o3_exp_com, na.rm = TRUE)
+
+PM25_1yr_IQR <- IQR(cohort_data$pm25_1yr_com, na.rm = TRUE)
+NO2_1yr_IQR <- IQR(cohort_data$no2_1yr_com, na.rm = TRUE)
+SO2_1yr_IQR <- IQR(cohort_data$so2_1yr_com, na.rm = TRUE)
+O3_1yr_IQR <- IQR(cohort_data$o3_1yr_com, na.rm = TRUE)
+
+cohort_data <- cohort_data %>%
+  mutate(pm25_exp_com = pm25_exp_com / PM25_24h_IQR,
+         no2_exp_com = no2_exp_com / NO2_24h_IQR,
+         so2_exp_com = so2_exp_com / SO2_24h_IQR,
+         o3_exp_com = o3_exp_com / O3_24h_IQR,
+         pm25_1yr_com = pm25_1yr_com / PM25_1yr_IQR,
+         no2_1yr_com = no2_1yr_com / NO2_1yr_IQR,
+         so2_1yr_com = so2_1yr_com / SO2_1yr_IQR,
+         o3_1yr_com = o3_1yr_com / O3_1yr_IQR)
+```
+
+# Generalized linear model
+
+## Function definitions
+
+To identify metabolites significantly associated with pollutant exposures, a generalized linear model was used of the form: $$ E(Y_{ij}) = \beta_0 + \beta_{1j}\text{PM}_{2.5i} + \beta_{2j}\text{NO}_{2i} + \beta_{3j}\text{SO}_{2i} + \beta_{4j}\text{O}_{3i} + \beta_{5j}\text{Sex}_{i} + \beta_{6j}\text{Age}_{i} + \beta_{7j}\text{BMI}_{i} + \beta_{8j}\text{Smoker status}_{i} + \beta_{9j}\text{High school graduation}_{i} + \beta_{10j}\text{Income}_{i} + \beta_{11j}\text{Alcohol consumption}_{i} + \beta_{12j}\text{Ethnicity}_{i} + \beta_{13j}\text{Temperature}_{i} $$
+
+Beta values indicated whether metabolites were up-regulated (positively associated) or down-regulated (negatively associated) as a result of pollutant exposure, and p-values provided a measure for the significance of the relationship between metabolite expression and pollutant exposure. Because of multiple tests, correction using the Benjamini-Hochberg technique was performed. A threshold of $\text{FDR} = 0.05$ was used to determine significance.
+
+```{r}
+# Create the generalized linear model function
+glm_pollutant_model <- function(DATA, FORMULA_VARIABLES) {
+  
+  # Obtain metabolite names
+  metabolite_names <- colnames(DATA[, `35`:ncol(DATA)])
+  
+  # Perform GLM on each metabolite
+  glm_results_list <- lapply(metabolite_names, function(metabolite) {
+    
+    f <- as.formula(paste0("`", metabolite, "` ~", paste(FORMULA_VARIABLES,
+                                                         collapse = "+")))
+    model <- glm(formula = f, data = DATA)
+    coefs <- summary(model)$coefficients
+    
+    data.frame(CHEM_ID = metabolite,
+               Coefficient = rownames(coefs),
+               BETA = coefs[, "Estimate"],
+               T_STAT = coefs[, "Estimate"] / coefs[, "Std. Error"],
+               # BETA_SD = coefs[, "Estimate"] / sd(DATA[[metabolite]], na.rm = TRUE),
+               PVAL = coefs[, "Pr(>|t|)"],
+               row.names = NULL)
+    
+  })
+  
+  # Bind results into a data frame
+  glm_results_df <- do.call(rbind, glm_results_list)
+  return(glm_results_df)
+  
+}
+```
+
+To visualize the results in a volcano plot, the following functions were created:
+
+```{r}
+# Create function to collate results for visualization in the volcano plot
+glm_results_volcano <- function(GLM_RESULTS_POLLUTANT) {
+  
+  volcano <- GLM_RESULTS_POLLUTANT %>%
+    mutate(CHEM_ID = as.numeric(CHEM_ID),
+           NEG_LOG10_PVAL = -log10(PVAL),
+           FDR = p.adjust(PVAL, method = "BH"),
+           SIGNIFICANCE = (FDR < 0.05),
+           CHANGE = case_when(BETA > 0 & SIGNIFICANCE == TRUE ~ "Upregulated",
+                              BETA < 0 & SIGNIFICANCE == TRUE ~ "Downregulated",
+                              .default = "No change")) %>%
+    left_join(chemid_ref[, c(1, 5, 6, 12, 13, 15, 16, 17)], by = "CHEM_ID") %>%
+    mutate(SUPER_PATHWAY = ifelse(SUPER_PATHWAY == "",
+                                  "Unnamed Metabolites", SUPER_PATHWAY))
+  
+  return(volcano)
+  
+}
+
+# Create function to generate volcano plot
+pollutant_model_volcano_plot <- function(VOLCANO_DATA, LABELED_METABOLITES, TIMEFRAME, POLLUTANT, MODELTYPE, PARTICIPANTS) {
+  
+  ggplot(VOLCANO_DATA, aes(x = BETA, y = NEG_LOG10_PVAL, color = CHANGE)) +
+    geom_point() +
+    scale_color_manual(values = c("Upregulated" = "red",
+                                  "Downregulated" = "blue",
+                                  "No change" = "grey")) +
+    labs(x = "Beta estimate per IQR increase",
+         y = expression("-log"[10]*"p-value")) +
+    geom_text_repel(
+      data = LABELED_METABOLITES,
+      aes(label = PLOT_NAME),
+      size = 3.5,
+      box.padding = 1,
+      point.padding = 1,
+      max.overlaps = Inf,
+      segment.color = "black",
+      show.legend = FALSE
+    ) +
+    theme_minimal() +
+    # ggtitle(paste("Associations between", TIMEFRAME, "average", POLLUTANT,
+    #               "& Metabolomics\nusing", MODELTYPE, "Model,", PARTICIPANTS)) +
+    theme(legend.position = "none")
+  
+}
+
+pollutant_model_volcano_plot_by_superpathway <- function(VOLCANO_DATA, LABELED_METABOLITES, TIMEFRAME, POLLUTANT, MODELTYPE, PARTICIPANTS) {
+  
+  ggplot(VOLCANO_DATA, aes(x = BETA, y = NEG_LOG10_PVAL,
+                           color = SUPER_PATHWAY, shape = CHANGE)) +
+    geom_point(alpha = 0.5) +
+    scale_color_manual(values = c("Amino Acid" = "#F8766D",
+                                  "Carbohydrate" = "#D89000",
+                                  "Cofactors and Vitamins" = "#A3A500",
+                                  "Energy" = "#00BF7D",
+                                  "Lipid" = "#00BFC4",
+                                  "Nucleotide" = "#00B9E3",
+                                  "Partially Characterized Molecules" = "#9590FF",
+                                  "Peptide" = "#DB72FB",
+                                  "Xenobiotics" = "#FF62BC",
+                                  "Unnamed Metabolites" = "#b9b9b9")) +
+    scale_shape_manual(values = c("Upregulated" = 19,
+                                  "Downregulated" = 19,
+                                  "No change" = 1)) +
+    labs(x = "Beta estimate per IQR increase",
+         y = expression("-log"[10]*"p-value"),
+         color = "Type") +
+    geom_text_repel(
+      data = LABELED_METABOLITES,
+      aes(label = PLOT_NAME),
+      size = 3.5,
+      box.padding = 1,
+      point.padding = 1,
+      max.overlaps = Inf,
+      segment.color = "black",
+      show.legend = FALSE
+    ) +
+    theme_minimal() +
+    # ggtitle(paste("Associations between", TIMEFRAME, "average", POLLUTANT,
+    #               "& Metabolomics\nusing", MODELTYPE, "Model,", PARTICIPANTS)) +
+    guides(shape = "none") +
+    theme(axis.title = element_text(size = 12),
+          legend.position = "bottom",
+          legend.title = element_blank(),
+          legend.text = element_text(size = 8))
+  
+}
+```
+
+The data contain pollutant exposure averages from 24 hours (short-term) and 1 year (long-term) prior to metabolite expression data collection. Separate analyses will be done for short-term (Aim 2) and long-term (Aim 3) averages.
+
+## GLM for 24-hour pollutant averages
+
+The following code snippet defines the variables for the 24-hour model:
+
+```{r}
+# Create list of variables for 24-hour model
+MPM_24h_formula_variables <- c("pm25_exp_com", "no2_exp_com", "so2_exp_com", "o3_exp_com", "temp_exp_com", "SEX_ASK_COM", "AGE_NMBR_COM", "HWT_DBMI_COM", "ICQ_SMOKE_COM", "ED_HSGR_COM", "ALC_FREQ_COM", "INC_TOT_COM", "DXA_WB_ETHNICITY_COM")
+```
+
+The following runs the generalized linear model on the 24-hour average pollutant exposures:
+
+```{r}
+MPM_24h_glm_results <- glm_pollutant_model(cohort_data, MPM_24h_formula_variables)
+```
+
+## GLM for 1-year pollutant averages
+
+The following code snippet defines the variables for the 1-year model:
+
+```{r}
+# Create list of variables for 1-year model
+MPM_1yr_formula_variables <- c("pm25_1yr_com", "no2_1yr_com", "so2_1yr_com", "o3_1yr_com", "temp_1yr_com", "SEX_ASK_COM", "AGE_NMBR_COM", "HWT_DBMI_COM", "ICQ_SMOKE_COM", "ED_HSGR_COM", "ALC_FREQ_COM", "INC_TOT_COM", "DXA_WB_ETHNICITY_COM")
+```
+
+The following runs the generalized linear model on the 1-year average pollutant exposures:
+
+```{r}
+MPM_1yr_glm_results <- glm_pollutant_model(cohort_data, MPM_1yr_formula_variables)
+```
+
+# Enrichment analysis
+
+To accomplish this aim, the R package fgsea will be used for enrichment analysis. It uses the beta values and associated standard errors obtained from Aim 1 to determine the degree of up-regulation or down-regulation to the biological pathways as a result of air pollution exposures. The metabolites have associated KEGG IDs that allow them to be compared against the KEGG pathways database.
+
+Since all the metabolites have beta values and standard errors associated with them, the functions can be run with the complete data set rather than only the associated metabolites. This way, we obtain a complete picture of dysregulation.
+
+The fgsea package requires a ranked statistic. This provides a directionality and a measure to the amount of dysregulation occurring per metabolite. The ranked statistic is given by: $$t = \frac{\beta}{\text{SE}}$$
+
+```{r}
+# Import SMPDB pathways
+smpdb_pathways <- fread("smpdb_pathways.csv")
+
+# Create a lookup table for KEGG IDs and HMDB IDs from SMPDB
+smpdb_lookup <- smpdb_pathways %>%
+  select(`Metabolite Name`, `KEGG ID`, `HMDB ID`) %>%
+  distinct()
+
+# Create a table of metabolites in our dataset with verifiable KEGG IDs and HMDB IDs
+available_smpdb_metabs <- MPM_1yr_NO2_results %>%
+  select(PLOT_NAME, HMDB, KEGG) %>%
+  
+  # Split comma-separated IDs into rows
+  separate_rows(HMDB, sep = ",") %>%
+  separate_rows(KEGG, sep = ",") %>%
+  filter(HMDB != "" | KEGG != "") %>%
+  
+  # Join lookup tables
+  left_join(smpdb_lookup, by = c("KEGG" = "KEGG ID")) %>%
+  select(-KEGG, -`Metabolite Name`) %>%
+  unique() %>%
+  mutate(loc = case_when(
+    HMDB %in% smpdb_lookup$`HMDB ID` ~ "HMDB",
+    `HMDB ID` %in% smpdb_lookup$`HMDB ID` ~ "HMDB_ID"
+    )
+  ) %>%
+  filter(!(loc == "HMDB_ID" & is.na(`HMDB ID`))) %>%
+  mutate(HMDB = case_when(
+    loc == "HMDB" ~ HMDB,
+    loc == "HMDB_ID" ~ `HMDB ID`
+  )) %>%
+  select(-loc, -`HMDB ID`) %>%
+  unique()
+
+manual_map_HMDB <- data.frame(
+  PLOT_NAME = c("3-hydroxybutyrate (BHBA)", "docosapentaenoate (DPA; 22:5n3)", "linolenate (18:3n3 or 3n6)", "malate", "proline", "bilirubin", "glycocholate", "dehydroepiandrosterone sulfate (DHEA-S)", "sphingomyelin (d18:2/18:1)*", "docosapentaenoate (DPA; 22:5n3)", "linoleoyl-arachidonoyl-glycerol (18:2/20:4) [1]*"),
+  HMDB = c("HMDB0000011", "HMDB0001976", "HMDB0001388", "HMDB0000156", "HMDB0000162", "HMDB0000054", "HMDB0000138", "HMDB0001032", "HMDB0001348", "HMDB0001976", "HMDB0007257")
+)
+
+available_smpdb_metabs <- available_smpdb_metabs %>%
+  left_join(manual_map_HMDB %>% rename(HMDB_manual = HMDB), by = "PLOT_NAME") %>%
+  mutate(HMDB = if_else(!is.na(HMDB_manual), HMDB_manual, HMDB)) %>%
+  select(-HMDB_manual) %>%
+  distinct(HMDB, .keep_all = TRUE)
+
+# Create a final list of metabolic pathways
+# This is our HMDB TERM2GENE list for clusterProfiler enricher()
+TERM2GENE_HMDB <- smpdb_pathways %>%
+  filter(`HMDB ID` %in% available_smpdb_metabs$HMDB) %>%
+  filter(`Pathway Subject` %in% c("Metabolic", "Physiological", "Protein", "Signaling")) %>%
+  mutate(`Pathway Name` = sub("\\s*\\(.*\\)$", "", `Pathway Name`)) %>%
+  distinct(`Pathway Name`, `Metabolite Name`, .keep_all = TRUE) %>%
+  select(TERM = `Pathway Name`, GENE = `HMDB ID`)
+
+## Create final pathway list for fgsea
+smpdb_pathway_enrichment_list <- TERM2GENE_HMDB %>%
+  group_by(TERM) %>%
+  summarize(GENE = list(unique(GENE)), .groups = "drop") %>%
+  deframe()
+```
+
+The next block then obtains a list of pathways from KEGG using the KEGGREST package:
+
+```{r}
+## Create pathways list
+pathways_list <- keggList("pathway", "hsa")
+kegg_pathways <- list()
+
+for (pid in names(pathways_list)) {
+  
+  # Get pathway details
+  pw_info <- keggGet(pid)[[1]]
+  
+  if (!is.null(pw_info$COMPOUND)) {
+    kegg_pathways[[pw_info$NAME]] <- names(pw_info$COMPOUND)
+  }
+  
+}
+
+## Create TERM2GENE from kegg_pathways
+TERM2GENE_KEGG <- enframe(kegg_pathways, name = "TERM", value = "GENE") %>%
+  unnest(GENE) %>%
+  distinct()
+
+## Create KEGG universe
+available_kegg_metabs <- MPM_1yr_NO2_results %>%
+  select(PLOT_NAME, HMDB, KEGG) %>%
+  
+  # Split comma-separated IDs into rows
+  separate_rows(HMDB, sep = ",") %>%
+  separate_rows(KEGG, sep = ",") %>%
+  filter(KEGG != "") %>%
+  
+  # Join lookup tables
+  left_join(smpdb_lookup, by = c("HMDB" = "HMDB ID")) %>%
+  select(-HMDB, -`Metabolite Name`) %>%
+  unique() %>%
+  mutate(loc = case_when(
+    KEGG %in% TERM2GENE_KEGG$GENE ~ "KEGG",
+    `KEGG ID` %in% TERM2GENE_KEGG$GENE ~ "KEGG_ID"
+    )
+  ) %>%
+  filter(!is.na(loc)) %>%
+  mutate(KEGG = case_when(
+    loc == "KEGG" ~ KEGG,
+    loc == "KEGG_ID" ~ `KEGG ID`
+  )) %>%
+  select(-loc, -`KEGG ID`) %>%
+  unique()
+
+manual_map_KEGG <- data.frame(
+  PLOT_NAME = c("13-HODE + 9-HODE", "5-oxoproline", "allantoin", "arabitol/xylitol", "arabonate/xylonate", "carbamazepine", "carnitine", "galactonate", "gamma-tocopherol/beta-tocopherol", "glutamate", "linolenate (18:3n3 or 3n6)", "lysine", "malate", "mannitol/sorbitol", "proline", "ribitol", "tartarate", "1,2-dipalmitoyl-GPC (16:0/16:0)", "N-alpha-acetylornithine", "bilirubin", "3-methylhistidine", "dehydroepiandrosterone sulfate (DHEA-S)", "4-acetamidophenol", "docosapentaenoate (DPA; 22:5n3)", "pregnenolone sulfate"),
+  KEGG = c("C14762", "C01879", "C02348", "C00379", "C00502", "C06868", "C00318", "C00880", "C02483", "C00025", "C06427", "C00047", "C00149", "C00794", "C00148", "C00474", "C00898", "C00157", "C00437", "C00486", "C01152", "C04555", "C06804", "C16513", "C18044")
+)
+
+available_kegg_metabs <- available_kegg_metabs %>%
+  left_join(manual_map_KEGG %>% rename(KEGG_manual = KEGG), by = "PLOT_NAME") %>%
+  mutate(KEGG = if_else(!is.na(KEGG_manual), KEGG_manual, KEGG)) %>%
+  select(-KEGG_manual) %>%
+  distinct(KEGG, .keep_all = TRUE)
+
+## Revise TERM2GENE
+TERM2GENE_KEGG <- TERM2GENE_KEGG %>%
+  filter(GENE %in% available_kegg_metabs$KEGG)
+
+TERM2GENE_KEGG$TERM <- str_remove(TERM2GENE_KEGG$TERM, " - Homo sapiens \\(human\\)")
+
+## Filter KEGG pathways
+kegg_pathways_filtered <- kegg_pathways[
+  lengths(lapply(kegg_pathways, intersect, names(PM25_24h_metabranks))) > 0
+]
+```
+
+## Function definitions
+
+```{r}
+# Separates KEGG IDs, removes metabolites without IDs, and removes unnamed metabolites
+all_mapped_ids <- unique(unlist(kegg_pathways))
+clean_metab_info <- function(DATA) {
+  metab_info <- DATA %>%
+    left_join(available_smpdb_metabs, by = "PLOT_NAME") %>%
+    left_join(available_kegg_metabs, by = "PLOT_NAME") %>%
+    mutate(HMDB = HMDB.y, KEGG = KEGG.y) %>%
+    select(-HMDB.x, -HMDB.y, -KEGG.x, -KEGG.y) %>%
+    filter((!is.na(KEGG) & KEGG != "") | !is.na(HMDB))
+  
+  return(metab_info)
+}
+```
+
+```{r}
+# Creates a named vector (i.e., ranked statistic with a label)
+named_vectors_KEGG <- function(DATA) {
+  kegg_data <- filter(DATA, !is.na(KEGG))
+  metabranks <- kegg_data$RANK_STAT
+  names(metabranks) <- kegg_data$KEGG
+  metabranks <- sort(metabranks, decreasing = TRUE)
+  
+  return(metabranks)
+}
+
+named_vectors_HMDB <- function(DATA) {
+  hmdb_data <- filter(DATA, !is.na(HMDB))
+  metabranks <- hmdb_data$RANK_STAT
+  names(metabranks) <- hmdb_data$HMDB
+  metabranks <- sort(metabranks, decreasing = TRUE)
+  
+  return(metabranks)
+}
+```
+
+```{r}
+# Obtains significantly associated pathways from MSEA result
+pollutant_MSEA_tidy <- function(MSEA_result) {
+  MSEA_result$pathway <- str_remove(MSEA_result$pathway, " - Homo sapiens \\(human\\)")
+  
+  MSEA_tidy <- MSEA_result %>%
+    arrange(padj) %>%
+    select(pathway, NES, pval, padj, size, leadingEdge) %>%
+    filter(padj <= 0.05) %>%
+    mutate(direction = factor(
+      NES > 0, levels = c(TRUE, FALSE), labels = c("Upregulated", "Downregulated")
+      ))
+  
+  return(MSEA_tidy)
+}
+
+# Plots MSEA result
+pollutant_MSEA_plot <- function(MSEA_tidy, POLLUTANT_TIMEPOINT, DATABASE) {
+  MSEA_dotplot_data <- MSEA_tidy %>%
+    group_by(direction) %>%
+    ungroup() %>%
+    mutate(direction = factor(direction, levels = c("Downregulated", "Upregulated"))) %>%
+    mutate(pathway = fct_reorder(pathway, NES))
+  
+  ggplot(MSEA_dotplot_data,
+         aes(x = abs(NES), y = pathway, size = size, color = padj)) +
+    geom_point() +
+    scale_color_gradient(low = "firebrick", high = "steelblue") +
+    labs(
+      x = "Magnitude of Normalized Enrichment Score (NES)",
+      y = "Pathway",
+      size = "Count",
+      title = paste("Enriched", DATABASE, "Pathways,", POLLUTANT_TIMEPOINT),
+      color = expression("p"["adj"])
+    ) +
+    theme_bw() +
+    facet_grid(cols = vars(direction)) +
+    theme(
+      legend.position = "bottom",
+      legend.text = element_text(size = 6),
+      legend.title = element_text(size = 8)
+    )
+}
+```
+
+# Aim 2: Identify individual metabolites and enriched biological pathways associated with acute pollutant exposure
+
+## PM2.5 (24-hour)
+
+```{r}
+# Creating data frame with results from PM2.5 association
+MPM_24h_glm_results_PM25 <- MPM_24h_glm_results %>%
+  filter(Coefficient == "pm25_exp_com") %>%
+  select(-Coefficient)
+
+MPM_24h_PM25_results <- glm_results_volcano(MPM_24h_glm_results_PM25)
+
+# Extracting the metabolites that have significant associations
+MPM_24h_PM25_assocmetabolites <- MPM_24h_PM25_results %>%
+  filter(CHANGE != "No change")
+
+# Output number of metabolites significantly associated with 24-hour averages of PM2.5
+nrow(MPM_24h_PM25_assocmetabolites)
+table(MPM_24h_PM25_assocmetabolites$CHANGE)
+```
+
+```{r warning=FALSE}
+# Plotting volcano plot
+MPM_24h_PM25_volcano_plot_superpathway <- pollutant_model_volcano_plot_by_superpathway(
+  MPM_24h_PM25_results, MPM_24h_PM25_assocmetabolites,
+  "24-hour", "PM2.5", "Multi-pollutant", "Participants with Metabolomic Data")
+
+# Display plot
+MPM_24h_PM25_volcano_plot_superpathway
+```
+
+```{r}
+# Create a list of ranked statistics
+PM25_24h_metab <- clean_metab_info(MPM_24h_PM25_results) %>% mutate(RANK_STAT = T_STAT)
+PM25_24h_metabranks_KEGG <- named_vectors_KEGG(PM25_24h_metab)
+PM25_24h_metabranks_HMDB <- named_vectors_HMDB(PM25_24h_metab)
+
+# Perform MSEA
+PM25_24h_MSEA_KEGG <- fgsea(pathways = kegg_pathways_filtered, stats = PM25_24h_metabranks_KEGG, minSize = 3)
+PM25_24h_MSEA_HMDB <- fgsea(pathways = smpdb_pathway_enrichment_list, stats = PM25_24h_metabranks_HMDB, minSize = 3)
+
+# Extract significant pathways
+PM25_24h_MSEA_KEGG_tidy <- pollutant_MSEA_tidy(PM25_24h_MSEA_KEGG)
+PM25_24h_MSEA_HMDB_tidy <- pollutant_MSEA_tidy(PM25_24h_MSEA_HMDB)
+
+nrow(PM25_24h_MSEA_KEGG_tidy)
+nrow(PM25_24h_MSEA_HMDB_tidy)
+```
+
+## NO2 (24-hour)
+
+```{r}
+# Creating data frame with results from NO2 association
+MPM_24h_glm_results_NO2 <- MPM_24h_glm_results %>%
+  filter(Coefficient == "no2_exp_com") %>%
+  select(-Coefficient)
+
+MPM_24h_NO2_results <- glm_results_volcano(MPM_24h_glm_results_NO2)
+
+# Extracting the metabolites that have significant associations
+MPM_24h_NO2_assocmetabolites <- MPM_24h_NO2_results %>%
+  filter(CHANGE != "No change")
+
+# Output number of metabolites significantly associated with 24-hour averages of NO2
+nrow(MPM_24h_NO2_assocmetabolites)
+table(MPM_24h_NO2_assocmetabolites$CHANGE)
+```
+
+```{r warning=FALSE}
+# Extracting the top metabolites
+MPM_24h_NO2_topmetabolites <- MPM_24h_NO2_assocmetabolites %>%
+  filter(!SUPER_PATHWAY %in% c("Unnamed Metabolites", "Xenobiotics")) %>%
+  slice_max(NEG_LOG10_PVAL, n = 25)
+  
+# Plotting volcano plot
+MPM_24h_NO2_volcano_plot_superpathway <- pollutant_model_volcano_plot_by_superpathway(
+  MPM_24h_NO2_results, MPM_24h_NO2_topmetabolites,
+  "24-hour", "NO2", "Multi-pollutant", "Participants with Metabolomic Data")
+
+# Display plot
+MPM_24h_NO2_volcano_plot_superpathway
+```
+
+```{r}
+# Create a list of ranked statistics
+NO2_24h_metab <- clean_metab_info(MPM_24h_NO2_results) %>% mutate(RANK_STAT = T_STAT)
+NO2_24h_metabranks_KEGG <- named_vectors_KEGG(NO2_24h_metab)
+NO2_24h_metabranks_HMDB <- named_vectors_HMDB(NO2_24h_metab)
+
+# Perform MSEA
+NO2_24h_MSEA_KEGG <- fgsea(pathways = kegg_pathways_filtered,
+                           stats = NO2_24h_metabranks_KEGG, minSize = 3)
+NO2_24h_MSEA_HMDB <- fgsea(pathways = smpdb_pathway_enrichment_list,
+                           stats = NO2_24h_metabranks_HMDB, minSize = 3)
+
+# Extract significant pathways
+NO2_24h_MSEA_KEGG_tidy <- pollutant_MSEA_tidy(NO2_24h_MSEA_KEGG)
+NO2_24h_MSEA_HMDB_tidy <- pollutant_MSEA_tidy(NO2_24h_MSEA_HMDB)
+
+nrow(NO2_24h_MSEA_KEGG_tidy)
+nrow(NO2_24h_MSEA_HMDB_tidy)
+```
+
+```{r}
+write.csv(MPM_24h_NO2_assocmetabolites, file = "MPM_no2_24h_associatedmetabolites.csv", row.names = FALSE)
+```
+
+
+## SO2 (24-hour)
+
+```{r}
+# Creating data frame with results from SO2 association
+MPM_24h_glm_results_SO2 <- MPM_24h_glm_results %>%
+  filter(Coefficient == "so2_exp_com") %>%
+  select(-Coefficient)
+
+MPM_24h_SO2_results <- glm_results_volcano(MPM_24h_glm_results_SO2)
+
+# Extracting the metabolites that have significant associations
+MPM_24h_SO2_assocmetabolites <- MPM_24h_SO2_results %>%
+  filter(CHANGE != "No change")
+
+# Output number of metabolites significantly associated with 24-hour averages of SO2
+nrow(MPM_24h_SO2_assocmetabolites)
+table(MPM_24h_SO2_assocmetabolites$CHANGE)
+```
+
+```{r warning=FALSE}
+# Extracting the top metabolites
+MPM_24h_SO2_topmetabolites <- MPM_24h_SO2_assocmetabolites %>%
+  filter(!SUPER_PATHWAY %in% c("Unnamed Metabolites","Xenobiotics")) %>%
+  slice_max(NEG_LOG10_PVAL, n = 25)
+  
+# Plotting volcano plot
+MPM_24h_SO2_volcano_plot_superpathway <- pollutant_model_volcano_plot_by_superpathway(
+  MPM_24h_SO2_results, MPM_24h_SO2_topmetabolites,
+  "24-hour", "SO2", "Multi-pollutant", "Participants with Metabolomic Data")
+
+# Display plot
+MPM_24h_SO2_volcano_plot_superpathway
+```
+
+```{r}
+SO2_24h_metab <- clean_metab_info(MPM_24h_SO2_results) %>% mutate(RANK_STAT = T_STAT)
+SO2_24h_metabranks_KEGG <- named_vectors_KEGG(SO2_24h_metab)
+SO2_24h_metabranks_HMDB <- named_vectors_HMDB(SO2_24h_metab)
+
+# Perform MSEA
+SO2_24h_MSEA_KEGG <- fgsea(pathways = kegg_pathways_filtered, stats = SO2_24h_metabranks_KEGG, minSize = 3)
+SO2_24h_MSEA_HMDB <- fgsea(pathways = smpdb_pathway_enrichment_list, stats = SO2_24h_metabranks_HMDB, minSize = 3)
+
+# Extract significant pathways
+SO2_24h_MSEA_KEGG_tidy <- pollutant_MSEA_tidy(SO2_24h_MSEA_KEGG)
+SO2_24h_MSEA_HMDB_tidy <- pollutant_MSEA_tidy(SO2_24h_MSEA_HMDB)
+
+# Plot dotplot
+nrow(SO2_24h_MSEA_KEGG_tidy)
+nrow(SO2_24h_MSEA_HMDB_tidy)
+```
+
+```{r}
+# Plot dotplot
+SO2_24h_MSEA_KEGG_dotplot <- pollutant_MSEA_plot(SO2_24h_MSEA_KEGG_tidy, "SO2 (24h)", "KEGG")
+SO2_24h_MSEA_HMDB_dotplot <- pollutant_MSEA_plot(SO2_24h_MSEA_HMDB_tidy, "SO2 (24h)", "SMPDB")
+
+SO2_24h_MSEA_KEGG_dotplot
+SO2_24h_MSEA_HMDB_dotplot
+```
+
+```{r}
+# Overrepresentation analysis
+SO2_24h_assocmetab_HMDB <- SO2_24h_metab %>% filter(FDR < 0.05 & !is.na(HMDB)) %>% pull(HMDB)
+SO2_24h_HMDB_ORA <- enricher(gene = SO2_24h_assocmetab_HMDB, TERM2GENE = TERM2GENE_HMDB, pvalueCutoff = 0.05, pAdjustMethod = "BH")
+SO2_24h_HMDB_ORA_plot <- dotplot(SO2_24h_HMDB_ORA, showCategory = 20) + ggtitle("Overrepresentation analysis using SMPDB, SO2 (24h)")
+SO2_24h_HMDB_ORA_plot
+
+SO2_24h_assocmetab_KEGG <- SO2_24h_metab %>% filter(FDR < 0.05 & !is.na(KEGG)) %>% pull(KEGG)
+SO2_24h_KEGG_ORA <- enricher(gene = SO2_24h_assocmetab_KEGG, TERM2GENE = TERM2GENE_KEGG, pvalueCutoff = 0.05, pAdjustMethod = "BH")
+SO2_24h_KEGG_ORA_plot <- dotplot(SO2_24h_KEGG_ORA, showCategory = 20) + ggtitle("Overrepresentation analysis using KEGG, SO2 (24h)")
+SO2_24h_KEGG_ORA_plot
+```
+
+```{r}
+write.csv(MPM_24h_SO2_assocmetabolites, file = "MPM_so2_24h_associatedmetabolites.csv", row.names = FALSE)
+```
+
+
+## O3 (24-hour)
+
+```{r}
+# Creating data frame with results from O3 association
+MPM_24h_glm_results_O3 <- MPM_24h_glm_results %>%
+  filter(Coefficient == "o3_exp_com") %>%
+  select(-Coefficient)
+
+MPM_24h_O3_results <- glm_results_volcano(MPM_24h_glm_results_O3)
+
+# Extracting the metabolites that have significant associations
+MPM_24h_O3_assocmetabolites <- MPM_24h_O3_results %>%
+  filter(CHANGE != "No change")
+
+# Output number of metabolites significantly associated with 24-hour averages of O3
+nrow(MPM_24h_O3_assocmetabolites)
+table(MPM_24h_O3_assocmetabolites$CHANGE)
+```
+
+```{r}
+# Extracting the top metabolites
+MPM_24h_O3_topmetabolites <- MPM_24h_O3_assocmetabolites %>%
+  filter(!SUPER_PATHWAY %in% c("Unnamed Metabolites","Xenobiotics")) %>%
+  slice_max(NEG_LOG10_PVAL, n = 25)
+
+# Plotting volcano plot
+MPM_24h_O3_volcano_plot_superpathway <- pollutant_model_volcano_plot_by_superpathway(
+  MPM_24h_O3_results, MPM_24h_O3_topmetabolites,
+  "24-hour", "O3", "Multi-pollutant", "Participants with Metabolomic Data")
+
+# Display plot
+MPM_24h_O3_volcano_plot_superpathway
+```
+
+```{r}
+O3_24h_metab <- clean_metab_info(MPM_24h_O3_results) %>% mutate(RANK_STAT = T_STAT)
+O3_24h_metabranks_KEGG <- named_vectors_KEGG(O3_24h_metab)
+O3_24h_metabranks_HMDB <- named_vectors_HMDB(O3_24h_metab)
+
+# Perform MSEA
+O3_24h_MSEA_KEGG <- fgsea(pathways = kegg_pathways_filtered, stats = O3_24h_metabranks_KEGG, minSize = 3)
+O3_24h_MSEA_HMDB <- fgsea(pathways = smpdb_pathway_enrichment_list, stats = O3_24h_metabranks_HMDB, minSize = 3)
+
+# Extract significant pathways
+O3_24h_MSEA_KEGG_tidy <- pollutant_MSEA_tidy(O3_24h_MSEA_KEGG)
+O3_24h_MSEA_HMDB_tidy <- pollutant_MSEA_tidy(O3_24h_MSEA_HMDB)
+
+# Plot dotplot
+nrow(O3_24h_MSEA_KEGG_tidy)
+nrow(O3_24h_MSEA_HMDB_tidy)
+```
+
+```{r}
+# Plot dotplot
+O3_24h_MSEA_KEGG_dotplot <- pollutant_MSEA_plot(O3_24h_MSEA_KEGG_tidy, "O3 (24h)", "KEGG")
+O3_24h_MSEA_HMDB_dotplot <- pollutant_MSEA_plot(O3_24h_MSEA_HMDB_tidy, "O3 (24h)", "SMPDB")
+
+O3_24h_MSEA_KEGG_dotplot
+O3_24h_MSEA_HMDB_dotplot
+```
+
+```{r}
+write.csv(MPM_24h_O3_assocmetabolites, file = "MPM_o3_24h_associatedmetabolites.csv", row.names = FALSE)
+```
+
+## Distribution of significantly associated metabolites
+
+The following code creates a data frame to include the distribution of all metabolites in the data set. This allows us to understand if the dysregulation due to air pollution is selective to particular metabolites or if it is a phenomenon observed across all metabolites.
+
+```{r}
+## Distribution of all metabolites ----
+cohort_metabolites <- chemid_ref %>%
+  filter(CHEM_ID %in% colnames(cohort_data[, `35`:ncol(cohort_data)])) %>%
+  select(CHEM_ID, SUPER_PATHWAY) %>%
+  mutate(SUPER_PATHWAY = ifelse(SUPER_PATHWAY== "",
+                                "Unnamed Metabolites", SUPER_PATHWAY))
+
+metabolites_stacked_bar <- as.list(table(cohort_metabolites$SUPER_PATHWAY))
+```
+
+The following code block visualizes the distribution of metabolite super pathways that are significantly associated with the 24-hour average pollutant exposures.
+
+```{r fig.height=12, fig.width=10, warning=FALSE}
+# 24-hour pollutant average results ----
+# Creating an empty data frame for the stacked bar
+MPM_24h_stacked_bar_results <- data.frame(matrix(ncol = 11))
+colnames(MPM_24h_stacked_bar_results) <- c("Pollutant", "Amino Acid", "Carbohydrate", "Cofactors and Vitamins", "Energy", "Lipid", "Nucleotide", "Partially Characterized Molecules", "Peptide", "Unnamed Metabolites", "Xenobiotics")
+
+# Creating summaries of number of metabolites in each super pathway
+MPM_24h_PM25_stacked_bar <- as.list(table(MPM_24h_PM25_assocmetabolites$SUPER_PATHWAY))
+MPM_24h_NO2_stacked_bar <- as.list(table(MPM_24h_NO2_assocmetabolites$SUPER_PATHWAY))
+MPM_24h_SO2_stacked_bar <- as.list(table(MPM_24h_SO2_assocmetabolites$SUPER_PATHWAY))
+MPM_24h_O3_stacked_bar <- as.list(table(MPM_24h_O3_assocmetabolites$SUPER_PATHWAY))
+
+# Adding summaries to stacked bar data frame
+MPM_24h_stacked_bar_results[1, names(metabolites_stacked_bar)] <- metabolites_stacked_bar
+MPM_24h_stacked_bar_results[2, names(MPM_24h_PM25_stacked_bar)] <- MPM_24h_PM25_stacked_bar
+MPM_24h_stacked_bar_results[3, names(MPM_24h_NO2_stacked_bar)] <- MPM_24h_NO2_stacked_bar
+MPM_24h_stacked_bar_results[4, names(MPM_24h_SO2_stacked_bar)] <- MPM_24h_SO2_stacked_bar
+MPM_24h_stacked_bar_results[5, names(MPM_24h_O3_stacked_bar)] <- MPM_24h_O3_stacked_bar
+
+MPM_24h_stacked_bar_results$Pollutant <- c(
+  "All metabolites", "PM25", "NO2", "SO2", "O3"
+  )
+
+MPM_24h_stacked_bar_results <- pivot_longer(
+  MPM_24h_stacked_bar_results,
+  cols = !Pollutant, names_to = "Super Pathway", values_to = "Count"
+  )
+
+# Releveling stacked bar data frame
+MPM_24h_stacked_bar_results$`Super Pathway` <- factor(
+  MPM_24h_stacked_bar_results$`Super Pathway`,
+  levels = c(
+    "Amino Acid", "Carbohydrate", "Cofactors and Vitamins", "Energy", "Lipid",
+    "Nucleotide", "Partially Characterized Molecules", "Peptide", "Xenobiotics",
+    "Unnamed Metabolites"
+    )
+  )
+
+# Calculating proportions
+MPM_24h_stacked_bar_results <- MPM_24h_stacked_bar_results %>%
+  group_by(Pollutant) %>%
+  mutate(Percentage = Count / sum(Count, na.rm = TRUE) * 100)
+
+MPM_24h_stacked_bar_plot_fill <- ggplot(
+  MPM_24h_stacked_bar_results, aes(x = Pollutant, y = Count, fill = `Super Pathway`)
+  ) +
+  geom_bar(stat = "identity", position = "fill") +
+  labs(
+    y = "Proportion",
+    title = "Proportional distribution of metabolites (24-hour exposures)"
+    ) +
+  scale_fill_manual(values = c(
+    "Amino Acid" = "#F8766D",
+    "Carbohydrate" = "#D89000",
+    "Cofactors and Vitamins" = "#A3A500",
+    "Energy" = "#00BF7D",
+    "Lipid" = "#00BFC4",
+    "Nucleotide" = "#00B9E3",
+    "Partially Characterized Molecules" = "#9590FF",
+    "Peptide" = "#DB72FB",
+    "Xenobiotics" = "#FF62BC",
+    "Unnamed Metabolites" = "#d9d9d9"
+  )) +
+  theme_bw()
+
+MPM_24h_stacked_bar_plot_absolute <- ggplot(
+  MPM_24h_stacked_bar_results, aes(x = Pollutant, y = Count, fill = `Super Pathway`)
+  ) +
+  geom_bar(stat = "identity") +
+  labs(
+    y = "Count",
+    title = "Absolute distribution of metabolites (24-hour exposures)"
+    ) +
+  scale_fill_manual(values = c(
+    "Amino Acid" = "#F8766D",
+    "Carbohydrate" = "#D89000",
+    "Cofactors and Vitamins" = "#A3A500",
+    "Energy" = "#00BF7D",
+    "Lipid" = "#00BFC4",
+    "Nucleotide" = "#00B9E3",
+    "Partially Characterized Molecules" = "#9590FF",
+    "Peptide" = "#DB72FB",
+    "Xenobiotics" = "#FF62BC",
+    "Unnamed Metabolites" = "#d9d9d9"
+  )) +
+  theme_bw()
+
+# Display one on top of the other
+MPM_24h_stacked_bar_plot_absolute / MPM_24h_stacked_bar_plot_fill +
+  plot_layout(guides = "collect") & theme(legend.position = "bottom")
+```
+
+# Aim 3: Identify individual metabolites and enriched biological pathways associated with long-term pollutant exposure
+
+## PM2.5 (1yr)
+
+```{r}
+# Creating data frame with results from PM2.5 association
+MPM_1yr_glm_results_PM25 <- MPM_1yr_glm_results %>%
+  filter(Coefficient == "pm25_1yr_com") %>%
+  select(-Coefficient)
+
+MPM_1yr_PM25_results <- glm_results_volcano(MPM_1yr_glm_results_PM25)
+
+# Extracting the metabolites that have significant associations
+MPM_1yr_PM25_assocmetabolites <- MPM_1yr_PM25_results %>%
+  filter(CHANGE != "No change")
+
+# Output number of metabolites significantly associated with 1-year averages of PM2.5
+nrow(MPM_1yr_PM25_assocmetabolites)
+table(MPM_1yr_PM25_assocmetabolites$CHANGE)
+```
+
+```{r warning=FALSE}
+# Extracting the top metabolites
+MPM_1yr_PM25_topmetabolites <- MPM_1yr_PM25_assocmetabolites %>%
+  filter(!SUPER_PATHWAY %in% c("Unnamed Metabolites", "Xenobiotics")) %>%
+  slice_max(NEG_LOG10_PVAL, n = 25)
+
+# Plotting volcano plot
+MPM_1yr_PM25_volcano_plot_superpathway <- pollutant_model_volcano_plot_by_superpathway(
+  MPM_1yr_PM25_results, MPM_1yr_PM25_topmetabolites,
+  "1-year", "PM2.5", "Multi-pollutant", "Participants with Metabolomic Data")
+
+# Display plot
+MPM_1yr_PM25_volcano_plot_superpathway
+```
+
+```{r}
+PM25_1yr_metab <- clean_metab_info(MPM_1yr_PM25_results) %>% mutate(RANK_STAT = T_STAT)
+PM25_1yr_metabranks_KEGG <- named_vectors_KEGG(PM25_1yr_metab)
+PM25_1yr_metabranks_HMDB <- named_vectors_HMDB(PM25_1yr_metab)
+
+# Perform MSEA
+PM25_1yr_MSEA_KEGG <- fgsea(pathways = kegg_pathways_filtered, stats = PM25_1yr_metabranks_KEGG, minSize = 3)
+PM25_1yr_MSEA_HMDB <- fgsea(pathways = smpdb_pathway_enrichment_list, stats = PM25_1yr_metabranks_HMDB, minSize = 3)
+
+# Extract significant pathways
+PM25_1yr_MSEA_KEGG_tidy <- pollutant_MSEA_tidy(PM25_1yr_MSEA_KEGG)
+PM25_1yr_MSEA_HMDB_tidy <- pollutant_MSEA_tidy(PM25_1yr_MSEA_HMDB)
+
+# Plot dotplot
+nrow(PM25_1yr_MSEA_KEGG_tidy)
+nrow(PM25_1yr_MSEA_HMDB_tidy)
+```
+
+```{r}
+# Plot dotplot
+PM25_1yr_MSEA_KEGG_dotplot <- pollutant_MSEA_plot(PM25_1yr_MSEA_KEGG_tidy, "PM2.5 (1yr)", "KEGG")
+PM25_1yr_MSEA_KEGG_dotplot
+```
+
+```{r}
+write.csv(MPM_1yr_PM25_assocmetabolites, file = "MPM_pm25_1yr_associatedmetabolites.csv", row.names = FALSE)
+```
+
+
+## NO2 (1yr)
+
+```{r}
+# Creating data frame with results from NO2 association
+MPM_1yr_glm_results_NO2 <- MPM_1yr_glm_results %>%
+  filter(Coefficient == "no2_1yr_com") %>%
+  select(-Coefficient)
+
+MPM_1yr_NO2_results <- glm_results_volcano(MPM_1yr_glm_results_NO2)
+
+# Extracting the metabolites that have significant associations
+MPM_1yr_NO2_assocmetabolites <- MPM_1yr_NO2_results %>%
+  filter(CHANGE != "No change")
+
+# Output number of metabolites significantly associated with 1-year averages of NO2
+nrow(MPM_1yr_NO2_assocmetabolites)
+table(MPM_1yr_NO2_assocmetabolites$CHANGE)
+```
+
+```{r}
+# Extracting the top metabolites
+MPM_1yr_NO2_topmetabolites <- MPM_1yr_NO2_assocmetabolites %>%
+  filter(!SUPER_PATHWAY %in% c("Unnamed Metabolites", "Xenobiotics")) %>%
+  slice_max(NEG_LOG10_PVAL, n = 25)
+
+# Plotting volcano plot
+MPM_1yr_NO2_volcano_plot_superpathway <- pollutant_model_volcano_plot_by_superpathway(
+  MPM_1yr_NO2_results, MPM_1yr_NO2_topmetabolites,
+  "1-year", "NO2", "Multi-pollutant", "Participants with Metabolomic Data")
+
+# Display plot
+MPM_1yr_NO2_volcano_plot_superpathway
+```
+
+```{r}
+NO2_1yr_metab <- clean_metab_info(MPM_1yr_NO2_results) %>% mutate(RANK_STAT = T_STAT)
+NO2_1yr_metabranks_KEGG <- named_vectors_KEGG(NO2_1yr_metab)
+NO2_1yr_metabranks_HMDB <- named_vectors_HMDB(NO2_1yr_metab)
+
+# Perform MSEA
+NO2_1yr_MSEA_KEGG <- fgsea(pathways = kegg_pathways_filtered, stats = NO2_1yr_metabranks_KEGG, minSize = 3)
+NO2_1yr_MSEA_HMDB <- fgsea(pathways = smpdb_pathway_enrichment_list, stats = NO2_1yr_metabranks_HMDB, minSize = 3)
+
+# Extract significant pathways
+NO2_1yr_MSEA_KEGG_tidy <- pollutant_MSEA_tidy(NO2_1yr_MSEA_KEGG)
+NO2_1yr_MSEA_HMDB_tidy <- pollutant_MSEA_tidy(NO2_1yr_MSEA_HMDB)
+
+# Plot dotplot
+nrow(NO2_1yr_MSEA_KEGG_tidy)
+nrow(NO2_1yr_MSEA_HMDB_tidy)
+```
+
+```{r}
+# Plot dotplot
+NO2_1yr_MSEA_KEGG_dotplot <- pollutant_MSEA_plot(NO2_1yr_MSEA_KEGG_tidy, "NO2 (1yr)", "KEGG")
+NO2_1yr_MSEA_HMDB_dotplot <- pollutant_MSEA_plot(NO2_1yr_MSEA_HMDB_tidy, "NO2 (1yr)", "SMPDB")
+
+NO2_1yr_MSEA_KEGG_dotplot
+NO2_1yr_MSEA_HMDB_dotplot
+```
+
+```{r}
+write.csv(MPM_1yr_NO2_assocmetabolites, file = "MPM_no2_1yr_associatedmetabolites.csv", row.names = FALSE)
+```
+
+## SO2 (1yr)
+
+```{r}
+# Creating data frame with results from SO2 association
+MPM_1yr_glm_results_SO2 <- MPM_1yr_glm_results %>%
+  filter(Coefficient == "so2_1yr_com") %>%
+  select(-Coefficient)
+
+MPM_1yr_SO2_results <- glm_results_volcano(MPM_1yr_glm_results_SO2)
+
+# Extracting the metabolites that have significant associations
+MPM_1yr_SO2_assocmetabolites <- MPM_1yr_SO2_results %>%
+  filter(CHANGE != "No change")
+
+# Output number of metabolites significantly associated with 1-year averages of SO2
+nrow(MPM_1yr_SO2_assocmetabolites)
+table(MPM_1yr_SO2_assocmetabolites$CHANGE)
+```
+
+```{r warning=FALSE}
+# Extracting the top metabolites
+MPM_1yr_SO2_topmetabolites <- MPM_1yr_SO2_assocmetabolites %>%
+  filter(!SUPER_PATHWAY %in% c("Unnamed Metabolites", "Xenobiotics")) %>%
+  slice_max(NEG_LOG10_PVAL, n = 25)
+
+# Plotting volcano plot
+MPM_1yr_SO2_volcano_plot_superpathway <- pollutant_model_volcano_plot_by_superpathway(
+  MPM_1yr_SO2_results, MPM_1yr_SO2_topmetabolites,
+  "1-year", "SO2", "Multi-pollutant", "Participants with Metabolomic Data")
+
+# Display plot
+MPM_1yr_SO2_volcano_plot_superpathway
+```
+
+```{r}
+SO2_1yr_metab <- clean_metab_info(MPM_1yr_SO2_results) %>% mutate(RANK_STAT = T_STAT)
+SO2_1yr_metabranks_KEGG <- named_vectors_KEGG(SO2_1yr_metab)
+SO2_1yr_metabranks_HMDB <- named_vectors_HMDB(SO2_1yr_metab)
+
+# Perform MSEA
+SO2_1yr_MSEA_KEGG <- fgsea(pathways = kegg_pathways_filtered, stats = SO2_1yr_metabranks_KEGG, minSize = 3)
+SO2_1yr_MSEA_HMDB <- fgsea(pathways = smpdb_pathway_enrichment_list, stats = SO2_1yr_metabranks_HMDB, minSize = 3)
+
+# Extract significant pathways
+SO2_1yr_MSEA_KEGG_tidy <- pollutant_MSEA_tidy(SO2_1yr_MSEA_KEGG)
+SO2_1yr_MSEA_HMDB_tidy <- pollutant_MSEA_tidy(SO2_1yr_MSEA_HMDB)
+
+# Plot dotplot
+nrow(SO2_1yr_MSEA_KEGG_tidy)
+nrow(SO2_1yr_MSEA_HMDB_tidy)
+```
+
+```{r}
+# Plot dotplot
+SO2_1yr_MSEA_KEGG_dotplot <- pollutant_MSEA_plot(SO2_1yr_MSEA_KEGG_tidy, "SO2 (1yr)", "KEGG")
+SO2_1yr_MSEA_KEGG_dotplot
+```
+
+```{r}
+write.csv(MPM_1yr_SO2_assocmetabolites, file = "MPM_so2_1yr_associatedmetabolites.csv", row.names = FALSE)
+```
+
+
+## O3 (1yr)
+
+```{r}
+# Creating data frame with results from O3 association
+MPM_1yr_glm_results_O3 <- MPM_1yr_glm_results %>%
+  filter(Coefficient == "o3_1yr_com") %>%
+  select(-Coefficient)
+
+MPM_1yr_O3_results <- glm_results_volcano(MPM_1yr_glm_results_O3)
+
+# Extracting the metabolites that have significant associations
+MPM_1yr_O3_assocmetabolites <- MPM_1yr_O3_results %>%
+  filter(CHANGE != "No change")
+
+# Output number of metabolites significantly associated with 1-year averages of O3
+nrow(MPM_1yr_O3_assocmetabolites)
+table(MPM_1yr_O3_assocmetabolites$CHANGE)
+```
+
+```{r warning=FALSE}
+# Extracting the top metabolites
+MPM_1yr_O3_topmetabolites <- MPM_1yr_O3_assocmetabolites %>%
+  filter(!SUPER_PATHWAY %in% c("Unnamed Metabolites", "Xenobiotics")) %>%
+  slice_max(NEG_LOG10_PVAL, n = 25)
+
+# Plotting volcano plot
+MPM_1yr_O3_volcano_plot_superpathway <- pollutant_model_volcano_plot_by_superpathway(
+  MPM_1yr_O3_results, MPM_1yr_O3_topmetabolites,
+  "1-year", "O3", "Multi-pollutant", "Participants with Metabolomic Data")
+
+# Display plot
+MPM_1yr_O3_volcano_plot_superpathway
+```
+
+```{r}
+O3_1yr_metab <- clean_metab_info(MPM_1yr_O3_results) %>% mutate(RANK_STAT = T_STAT)
+O3_1yr_metabranks_KEGG <- named_vectors_KEGG(O3_1yr_metab)
+O3_1yr_metabranks_HMDB <- named_vectors_HMDB(O3_1yr_metab)
+
+# Perform MSEA
+O3_1yr_MSEA_KEGG <- fgsea(pathways = kegg_pathways_filtered, stats = O3_1yr_metabranks_KEGG, minSize = 3)
+O3_1yr_MSEA_HMDB <- fgsea(pathways = smpdb_pathway_enrichment_list, stats = O3_1yr_metabranks_HMDB, minSize = 3)
+
+# Extract significant pathways
+O3_1yr_MSEA_KEGG_tidy <- pollutant_MSEA_tidy(O3_1yr_MSEA_KEGG)
+O3_1yr_MSEA_HMDB_tidy <- pollutant_MSEA_tidy(O3_1yr_MSEA_HMDB)
+
+# Plot dotplot
+nrow(O3_1yr_MSEA_KEGG_tidy)
+nrow(O3_1yr_MSEA_HMDB_tidy)
+```
+
+```{r}
+# Plot dotplot
+O3_1yr_MSEA_HMDB_dotplot <- pollutant_MSEA_plot(O3_1yr_MSEA_HMDB_tidy, "O3 (1yr)", "SMPDB")
+O3_1yr_MSEA_HMDB_dotplot
+```
+
+```{r}
+write.csv(MPM_1yr_O3_assocmetabolites, file = "MPM_o3_1yr_associatedmetabolites.csv", row.names = FALSE)
+```
+
+## Distribution of significantly associated metabolites
+
+```{r fig.height=12, fig.width=10, warning=FALSE}
+# Creating an empty data frame for the stacked bar
+MPM_1yr_stacked_bar_results <- data.frame(matrix(ncol = 11))
+colnames(MPM_1yr_stacked_bar_results) <- c("Pollutant", "Amino Acid", "Carbohydrate", "Cofactors and Vitamins", "Energy", "Lipid", "Nucleotide", "Partially Characterized Molecules", "Peptide", "Unnamed Metabolites", "Xenobiotics")
+
+MPM_1yr_PM25_stacked_bar <- as.list(table(MPM_1yr_PM25_assocmetabolites$SUPER_PATHWAY))
+MPM_1yr_NO2_stacked_bar <- as.list(table(MPM_1yr_NO2_assocmetabolites$SUPER_PATHWAY))
+MPM_1yr_SO2_stacked_bar <- as.list(table(MPM_1yr_SO2_assocmetabolites$SUPER_PATHWAY))
+MPM_1yr_O3_stacked_bar <- as.list(table(MPM_1yr_O3_assocmetabolites$SUPER_PATHWAY))
+
+MPM_1yr_stacked_bar_results[1, names(metabolites_stacked_bar)] <- metabolites_stacked_bar
+MPM_1yr_stacked_bar_results[2, names(MPM_1yr_PM25_stacked_bar)] <- MPM_1yr_PM25_stacked_bar
+MPM_1yr_stacked_bar_results[3, names(MPM_1yr_NO2_stacked_bar)] <- MPM_1yr_NO2_stacked_bar
+MPM_1yr_stacked_bar_results[4, names(MPM_1yr_SO2_stacked_bar)] <- MPM_1yr_SO2_stacked_bar
+MPM_1yr_stacked_bar_results[5, names(MPM_1yr_O3_stacked_bar)] <- MPM_1yr_O3_stacked_bar
+
+MPM_1yr_stacked_bar_results$Pollutant <- c(
+  "All metabolites", "PM25", "NO2", "SO2", "O3")
+
+MPM_1yr_stacked_bar_results <- pivot_longer(
+  MPM_1yr_stacked_bar_results,
+  cols = !Pollutant, names_to = "Super Pathway", values_to = "Count"
+  )
+
+MPM_1yr_stacked_bar_results$`Super Pathway` <- factor(
+  MPM_1yr_stacked_bar_results$`Super Pathway`,
+  levels = c("Amino Acid", "Carbohydrate", "Cofactors and Vitamins", "Energy", "Lipid",
+             "Nucleotide", "Partially Characterized Molecules", "Peptide",
+             "Xenobiotics","Unnamed Metabolites")
+  )
+
+# Calculating proportions
+MPM_1yr_stacked_bar_results <- MPM_1yr_stacked_bar_results %>%
+  group_by(Pollutant) %>%
+  mutate(Percentage = Count / sum(Count, na.rm = TRUE) * 100)
+
+MPM_1yr_stacked_bar_plot_fill <- ggplot(
+  MPM_1yr_stacked_bar_results,
+  aes(x = Pollutant, y = Count, fill = `Super Pathway`)) +
+  geom_bar(stat = "identity", position = "fill") +
+  labs(y = "Proportion",
+       title = "Proportional distribution of metabolites (1-year exposures)") +
+  scale_fill_manual(values = c(
+    "Amino Acid" = "#F8766D",
+    "Carbohydrate" = "#D89000",
+    "Cofactors and Vitamins" = "#A3A500",
+    "Energy" = "#00BF7D",
+    "Lipid" = "#00BFC4",
+    "Nucleotide" = "#00B9E3",
+    "Partially Characterized Molecules" = "#9590FF",
+    "Peptide" = "#DB72FB",
+    "Xenobiotics" = "#FF62BC",
+    "Unnamed Metabolites" = "#d9d9d9"
+  )) +
+  theme_bw()
+
+MPM_1yr_stacked_bar_plot_absolute <- ggplot(
+  MPM_1yr_stacked_bar_results,
+  aes(x = Pollutant, y = Count, fill = `Super Pathway`)) +
+  geom_bar(stat = "identity") +
+  labs(y = "Count",
+       title = "Absolute distribution of metabolites (1-year exposures)") +
+  scale_fill_manual(values = c(
+    "Amino Acid" = "#F8766D",
+    "Carbohydrate" = "#D89000",
+    "Cofactors and Vitamins" = "#A3A500",
+    "Energy" = "#00BF7D",
+    "Lipid" = "#00BFC4",
+    "Nucleotide" = "#00B9E3",
+    "Partially Characterized Molecules" = "#9590FF",
+    "Peptide" = "#DB72FB",
+    "Xenobiotics" = "#FF62BC",
+    "Unnamed Metabolites" = "#d9d9d9"
+  )) +
+  theme_bw()
+
+# Display one on top of the other
+MPM_1yr_stacked_bar_plot_absolute / MPM_1yr_stacked_bar_plot_fill +
+  plot_layout(guides = "collect") & theme(legend.position = "bottom")
+```
